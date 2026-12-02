@@ -57,7 +57,8 @@ def read_net_bytes():
         if ":" not in line:
             continue
         iface, rest = line.split(":", 1)
-        if iface.strip() == "lo":
+        name = iface.strip()
+        if name == "lo" or name.startswith(("docker", "veth", "br-", "virbr")):
             continue
         parts = rest.split()
         if len(parts) >= 9:
@@ -115,12 +116,12 @@ class Metrics:
         disk = read_disk_sectors()
         d_disk = max(0, disk - self.disk_prev) / dt
         self.disk_prev = disk
-        raw_io = min(1.0, math.log1p(d_disk) / 10.0)
+        raw_io = min(1.0, math.log1p(d_disk / 64.0) / 9.0)
 
         net = read_net_bytes()
         d_net = max(0, net - self.net_prev) / dt
         self.net_prev = net
-        raw_net = min(1.0, math.log1p(d_net) / 14.0)
+        raw_net = min(1.0, math.log1p(d_net / 4096.0) / 10.2)
 
         if now - self.last_gpu >= 1.0:
             self.gpu, self.gpu_temp = read_gpu()
