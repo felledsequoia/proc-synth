@@ -134,46 +134,70 @@ class Metrics:
 
 
 class Synth:
-    def __init__(self, gain=0.18, drone=1.0, tape=1.0, crackle=1.0):
+    def __init__(self, gain=0.22, drone=1.0, tape=0.25, crackle=0.2):
         self.gain = gain
         self.w_drone = drone
         self.w_tape = tape
         self.w_crackle = crackle
-        self.p_cpu = 0.0
-        self.p_gpu = 0.0
+        self.phases = [0.0, 0.0, 0.0, 0.0, 0.0]
         self.p_wow = 0.0
+        self.p_lfo = 0.0
+        self.p_ping = 0.0
+        self.ping_env = 0.0
+        self.ping_f = 440.0
         self.lp_tape = 0.0
 
     def render_chunk(self, m):
         buf = array.array("h")
-        # CPU -> drone pitch & harmonic body
-        base_f = 55.0 + m.cpu * 35.0
-        drone_lvl = (0.18 + m.cpu * 0.32) * self.w_drone
-        # GPU -> upper 5th shimmer + thermal detune
-        detune = 1.498 + max(0.0, m.gpu_temp - 40.0) * 0.0003
-        gpu_lvl = (0.04 + m.gpu * 0.28) * self.w_drone
-        # RAM -> tape low-pass warmth + slow pitch wow
-        alpha = max(0.04, 0.32 - m.ram * 0.24)
-        wow_depth = 0.001 + m.ram * 0.004
-        # Network -> tape hiss / air
-        hiss_lvl = (0.04 + m.net * 0.32) * self.w_tape
-        # Disk I/O -> crackle burst density
-        crackle_p = (0.00015 + m.io * 0.008) * self.w_crackle
+        # 5 warm harmonic sine voices: A1 root, A2 octave, E3 fifth, B3 ninth, E4 upper fifth
+        root = 55.0 + m.cpu * 18.0
+        detune = 1.0 + max(0.0, m.gpu_temp - 40.0) * 0.00025
+        freqs = [root, root * 2.0, root * 3.0 * detune, root * 4.5, root * 6.0 * (2.0 - detune)]
+        amps = [
+            (0.32 + m.cpu * 0.22) * self.w_drone,
+            (0.24 + m.ram * 0.20) * self.w_drone,
+            (0.16 + m.gpu * 0.24) * self.w_drone,
+            (0.10 + m.net * 0.18) * self.w_drone,
+            (0.06 + (m.net + m.gpu) * 0.12) * self.w_drone,
+        ]
+        # Trigger a soft sine bell ping on disk I/O bursts
+        if m.io > 0.12 and self.ping_env < 0.05:
+            self.ping_env = min(0.22, 0.06 + m.io * 0.18) * self.w_drone
+            self.ping_f = random.choice((440.0, 493.88, 554.37, 659.25))
 
-        inc_wow = 2.0 * math.pi * (0.35 + m.ram * 0.4) / RATE
+        alpha = max(0.03, 0.16 - m.ram * 0.10)
+        wow_depth = 0.0012 + m.ram * 0.0025
+        hiss_lvl = (0.015 + m.net * 0.08) * self.w_tape
+        crackle_p = (0.00008 + m.io * 0.003) * self.w_crackle
+
+        inc_wow = 2.0 * math.pi * 0.28 / RATE
+        inc_lfo = 2.0 * math.pi * 0.11 / RATE
+        two_pi_sr = 2.0 * math.pi / RATE
+
         for _ in range(CHUNK_SAMPLES):
             self.p_wow += inc_wow
+            self.p_lfo += inc_lfo
             wow = 1.0 + math.sin(self.p_wow) * wow_depth
-            self.p_cpu += 2.0 * math.pi * (base_f * wow) / RATE
-            self.p_gpu += 2.0 * math.pi * (base_f * detune * wow) / RATE
+            breath = 0.85 + 0.15 * math.sin(self.p_lfo)
 
-            drone = math.sin(self.p_cpu) * drone_lvl + math.sin(self.p_gpu) * gpu_lvl
+            s = 0.0
+            for idx in range(5):
+                self.phases[idx] += freqs[idx] * wow * two_pi_sr
+                s += math.sin(self.phases[idx]) * amps[idx]
+            s *= breath
+
+            if self.ping_env > 0.0005:
+                self.p_ping += self.ping_f * two_pi_sr
+                s += math.sin(self.p_ping) * self.ping_env
+                self.ping_env *= 0.99985
+
             white = random.uniform(-1.0, 1.0)
             self.lp_tape += alpha * (white - self.lp_tape)
             tape = self.lp_tape * hiss_lvl
-            pop = random.uniform(-0.85, 0.85) if random.random() < crackle_p else 0.0
-            sample = max(-0.98, min(0.98, (drone + tape + pop) * self.gain))
-            buf.append(int(sample * 32767))
+            pop = random.uniform(-0.5, 0.5) if random.random() < crackle_p else 0.0
+
+            out = math.tanh((s + tape + pop) * self.gain * 1.4)
+            buf.append(int(out * 32767))
         return buf.tobytes()
 
 
@@ -191,10 +215,10 @@ def open_sink(wav_path):
 
 def main():
     ap = argparse.ArgumentParser(description="PipeWire system-load ambient synth.")
-    ap.add_argument("--gain", type=float, default=0.18, help="Master gain 0.0-1.0")
-    ap.add_argument("--drone", type=float, default=1.0, help="CPU/GPU drone mix weight")
-    ap.add_argument("--tape", type=float, default=1.0, help="RAM/Network tape hiss mix weight")
-    ap.add_argument("--crackle", type=float, default=1.0, help="Disk I/O crackle mix weight")
+    ap.add_argument("--gain", type=float, default=0.22, help="Master gain 0.0-1.0")
+    ap.add_argument("--drone", type=float, default=1.0, help="Warm multi-sine chord mix weight")
+    ap.add_argument("--tape", type=float, default=0.25, help="Subtle tape hiss mix weight")
+    ap.add_argument("--crackle", type=float, default=0.2, help="Subtle crackle mix weight")
     ap.add_argument("--status", action="store_true", help="Print live telemetry to stderr")
     ap.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = forever)")
     ap.add_argument("--wav", help="Write WAV file instead of streaming to PipeWire")
