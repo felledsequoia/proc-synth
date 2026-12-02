@@ -4,7 +4,7 @@ After=pipewire.service
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 %h/.local/bin/proc_synth.py --mode tape --gain 0.16
+ExecStart=/usr/bin/python3 %h/.local/bin/proc_synth.py --gain 0.16
 Restart=on-failure
 RestartSec=3
 

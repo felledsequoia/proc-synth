@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""proc-synth — Linux PipeWire ambient synth driven by live system load.
+"""proc-synth — Linux PipeWire ambient synth mapped to live hardware telemetry.
 
-Reads /proc/stat, /proc/diskstats, /proc/net/dev, and optional nvidia-smi,
-then streams subtle drone, tape hiss, and crackle to PipeWire via pw-cat.
-Pure Python stdlib.
+Mapping:
+  CPU      -> Drone pitch & harmonic depth
+  RAM      -> Tape warmth, low-pass cutoff & slow wow
+  Disk I/O -> Vinyl / mechanical crackle bursts
+  Network  -> Tape hiss / air level
+  GPU      -> Upper harmonic shimmer & temperature detune
+
+Pure Python stdlib + pw-cat.
 """
 import argparse
 import array
@@ -24,8 +29,17 @@ CHUNK_SAMPLES = int(RATE * CHUNK_SEC)
 def read_cpu():
     line = Path("/proc/stat").read_text().splitlines()[0].split()
     vals = [int(x) for x in line[1:8]]
-    idle = vals[3] + vals[4]
-    return idle, sum(vals)
+    return vals[3] + vals[4], sum(vals)
+
+
+def read_ram():
+    info = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        k, v = line.split(":", 1)
+        info[k] = int(v.strip().split()[0])
+    total = max(1, info.get("MemTotal", 1))
+    avail = info.get("MemAvailable", total)
+    return max(0.0, min(1.0, 1.0 - avail / total))
 
 
 def read_disk_sectors():
@@ -78,6 +92,7 @@ class Metrics:
         self.net_prev = read_net_bytes()
         self.t_prev = time.monotonic()
         self.cpu = 0.0
+        self.ram = read_ram()
         self.io = 0.0
         self.net = 0.0
         self.gpu = 0.0
@@ -95,6 +110,8 @@ class Metrics:
         self.cpu_prev = (idle, total)
         raw_cpu = max(0.0, min(1.0, 1.0 - d_idle / d_total))
 
+        raw_ram = read_ram()
+
         disk = read_disk_sectors()
         d_disk = max(0, disk - self.disk_prev) / dt
         self.disk_prev = disk
@@ -110,38 +127,51 @@ class Metrics:
             self.last_gpu = now
 
         self.cpu = 0.7 * self.cpu + 0.3 * raw_cpu
-        self.io = 0.7 * self.io + 0.3 * raw_io
-        self.net = 0.7 * self.net + 0.3 * raw_net
+        self.ram = 0.85 * self.ram + 0.15 * raw_ram
+        self.io = 0.6 * self.io + 0.4 * raw_io
+        self.net = 0.65 * self.net + 0.35 * raw_net
 
 
 class Synth:
-    def __init__(self, mode="tape", gain=0.18):
-        self.mode = mode
+    def __init__(self, gain=0.18, drone=1.0, tape=1.0, crackle=1.0):
         self.gain = gain
-        self.phase1 = 0.0
-        self.phase2 = 0.0
-        self.lp = 0.0
+        self.w_drone = drone
+        self.w_tape = tape
+        self.w_crackle = crackle
+        self.p_cpu = 0.0
+        self.p_gpu = 0.0
+        self.p_wow = 0.0
+        self.lp_tape = 0.0
 
     def render_chunk(self, m):
         buf = array.array("h")
-        base_f = 55.0 + m.cpu * 28.0 + m.gpu * 22.0
-        detune = 1.004 + (m.gpu_temp - 40.0) * 0.0002
-        hiss_lvl = (0.08 + m.io * 0.25 + m.net * 0.2) * (1.2 if self.mode == "tape" else 0.4)
-        drone_lvl = 0.35 if self.mode in ("tape", "drone") else 0.1
-        crackle_p = (0.0004 + (m.io + m.net) * 0.004) * (2.5 if self.mode == "crackle" else 1.0)
-        inc1 = 2.0 * math.pi * base_f / RATE
-        inc2 = 2.0 * math.pi * (base_f * detune * 1.5) / RATE
-        alpha = 0.18 + m.cpu * 0.25
+        # CPU -> drone pitch & harmonic body
+        base_f = 55.0 + m.cpu * 35.0
+        drone_lvl = (0.18 + m.cpu * 0.32) * self.w_drone
+        # GPU -> upper 5th shimmer + thermal detune
+        detune = 1.498 + max(0.0, m.gpu_temp - 40.0) * 0.0003
+        gpu_lvl = (0.04 + m.gpu * 0.28) * self.w_drone
+        # RAM -> tape low-pass warmth + slow pitch wow
+        alpha = max(0.04, 0.32 - m.ram * 0.24)
+        wow_depth = 0.001 + m.ram * 0.004
+        # Network -> tape hiss / air
+        hiss_lvl = (0.04 + m.net * 0.32) * self.w_tape
+        # Disk I/O -> crackle burst density
+        crackle_p = (0.00015 + m.io * 0.008) * self.w_crackle
 
+        inc_wow = 2.0 * math.pi * (0.35 + m.ram * 0.4) / RATE
         for _ in range(CHUNK_SAMPLES):
-            self.phase1 += inc1
-            self.phase2 += inc2
-            drone = (math.sin(self.phase1) + 0.45 * math.sin(self.phase2)) * drone_lvl
+            self.p_wow += inc_wow
+            wow = 1.0 + math.sin(self.p_wow) * wow_depth
+            self.p_cpu += 2.0 * math.pi * (base_f * wow) / RATE
+            self.p_gpu += 2.0 * math.pi * (base_f * detune * wow) / RATE
+
+            drone = math.sin(self.p_cpu) * drone_lvl + math.sin(self.p_gpu) * gpu_lvl
             white = random.uniform(-1.0, 1.0)
-            self.lp += alpha * (white - self.lp)
-            hiss = self.lp * hiss_lvl
-            pop = random.uniform(-0.8, 0.8) if random.random() < crackle_p else 0.0
-            sample = max(-0.98, min(0.98, (drone + hiss + pop) * self.gain))
+            self.lp_tape += alpha * (white - self.lp_tape)
+            tape = self.lp_tape * hiss_lvl
+            pop = random.uniform(-0.85, 0.85) if random.random() < crackle_p else 0.0
+            sample = max(-0.98, min(0.98, (drone + tape + pop) * self.gain))
             buf.append(int(sample * 32767))
         return buf.tobytes()
 
@@ -160,14 +190,22 @@ def open_sink(wav_path):
 
 def main():
     ap = argparse.ArgumentParser(description="PipeWire system-load ambient synth.")
-    ap.add_argument("--mode", choices=["tape", "drone", "crackle"], default="tape")
-    ap.add_argument("--gain", type=float, default=0.18, help="Output level 0.0-1.0")
+    ap.add_argument("--gain", type=float, default=0.18, help="Master gain 0.0-1.0")
+    ap.add_argument("--drone", type=float, default=1.0, help="CPU/GPU drone mix weight")
+    ap.add_argument("--tape", type=float, default=1.0, help="RAM/Network tape hiss mix weight")
+    ap.add_argument("--crackle", type=float, default=1.0, help="Disk I/O crackle mix weight")
+    ap.add_argument("--status", action="store_true", help="Print live telemetry to stderr")
     ap.add_argument("--duration", type=float, default=0.0, help="Stop after N seconds (0 = forever)")
     ap.add_argument("--wav", help="Write WAV file instead of streaming to PipeWire")
     args = ap.parse_args()
 
     metrics = Metrics()
-    synth = Synth(mode=args.mode, gain=max(0.0, min(1.0, args.gain)))
+    synth = Synth(
+        gain=max(0.0, min(1.0, args.gain)),
+        drone=max(0.0, args.drone),
+        tape=max(0.0, args.tape),
+        crackle=max(0.0, args.crackle),
+    )
     wf, proc = open_sink(args.wav)
     start = time.monotonic()
     chunks = 0
@@ -175,6 +213,13 @@ def main():
         while True:
             if chunks % 3 == 0:
                 metrics.sample()
+            if args.status and chunks % 10 == 0:
+                sys.stderr.write(
+                    f"\rCPU(drone)={metrics.cpu:4.0%}  RAM(warmth)={metrics.ram:4.0%}  "
+                    f"IO(crackle)={metrics.io:4.0%}  NET(hiss)={metrics.net:4.0%}  "
+                    f"GPU={metrics.gpu:4.0%} {metrics.gpu_temp:2.0f}C   "
+                )
+                sys.stderr.flush()
             raw = synth.render_chunk(metrics)
             if wf:
                 wf.writeframes(raw)
@@ -193,6 +238,8 @@ def main():
     except (KeyboardInterrupt, BrokenPipeError):
         pass
     finally:
+        if args.status:
+            sys.stderr.write("\n")
         if wf:
             wf.close()
         if proc:

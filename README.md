@@ -1,15 +1,20 @@
 # proc-synth
 
-Linux PipeWire ambient synth daemon driven by live system load. Pure Python stdlib + `pw-cat`.
+Linux PipeWire ambient synth daemon mapped to live hardware telemetry. Pure Python stdlib + `pw-cat`.
 
-Reads `/proc/stat`, `/proc/diskstats`, `/proc/net/dev`, and optional `nvidia-smi` GPU load/temperature to modulate a subtle drone, tape hiss, and vinyl crackle in real time.
+## Telemetry mapping
+
+- **CPU** (`/proc/stat`) -> drone pitch and body
+- **RAM** (`/proc/meminfo`) -> tape low-pass warmth and slow wow
+- **Disk I/O** (`/proc/diskstats`) -> vinyl / mechanical crackle bursts
+- **Network** (`/proc/net/dev`) -> tape hiss / air level
+- **GPU** (`nvidia-smi`, optional) -> upper 5th harmonic shimmer and thermal detune
 
 ## Usage
 
 ```bash
-python3 proc_synth.py --mode tape --gain 0.16
-python3 proc_synth.py --mode drone --gain 0.2
-python3 proc_synth.py --mode crackle --gain 0.15
+python3 proc_synth.py --status --gain 0.18
+python3 proc_synth.py --drone 1.0 --tape 0.8 --crackle 1.2
 python3 proc_synth.py --duration 5 --wav test.wav
 ```
 
