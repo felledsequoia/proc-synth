@@ -142,9 +142,6 @@ class Synth:
         self.phases = [0.0, 0.0, 0.0, 0.0, 0.0]
         self.p_wow = 0.0
         self.p_lfo = 0.0
-        self.p_ping = 0.0
-        self.ping_env = 0.0
-        self.ping_f = 440.0
         self.lp_tape = 0.0
 
     def render_chunk(self, m):
@@ -160,10 +157,6 @@ class Synth:
             (0.10 + m.net * 0.18) * self.w_drone,
             (0.06 + (m.net + m.gpu) * 0.12) * self.w_drone,
         ]
-        # Trigger a soft sine bell ping on disk I/O bursts
-        if m.io > 0.12 and self.ping_env < 0.05:
-            self.ping_env = min(0.22, 0.06 + m.io * 0.18) * self.w_drone
-            self.ping_f = random.choice((440.0, 493.88, 554.37, 659.25))
 
         alpha = max(0.03, 0.16 - m.ram * 0.10)
         wow_depth = 0.0012 + m.ram * 0.0025
@@ -185,11 +178,6 @@ class Synth:
                 self.phases[idx] += freqs[idx] * wow * two_pi_sr
                 s += math.sin(self.phases[idx]) * amps[idx]
             s *= breath
-
-            if self.ping_env > 0.0005:
-                self.p_ping += self.ping_f * two_pi_sr
-                s += math.sin(self.p_ping) * self.ping_env
-                self.ping_env *= 0.99985
 
             white = random.uniform(-1.0, 1.0)
             self.lp_tape += alpha * (white - self.lp_tape)
